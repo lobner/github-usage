@@ -169,7 +169,11 @@ fn parse(body: &[u8]) -> Result<Quota, Error> {
         .map_err(|e| Error::Other(format!("parse copilot response: {e}")))?;
 
     let p = &r.quota_snapshots.premium;
-    if p.unlimited || !p.has_quota || p.entitlement <= 0.0 {
+    // has_quota is not a test for a metered plan: GitHub sets it to false when
+    // the allowance is used up and overage is not permitted, and keeps the
+    // entitlement. Only an unlimited plan or one with no entitlement has
+    // nothing to meter.
+    if p.unlimited || p.entitlement <= 0.0 {
         return Err(Error::NoQuota);
     }
 
@@ -403,6 +407,30 @@ mod tests {
         assert_eq!(q.resets_at, Some(utc(2026, 9, 1)));
     }
 
+    /// What the endpoint returned on 2026-11-30, when the whole allowance was
+    /// used and overage was not permitted: `has_quota` goes false, but the
+    /// entitlement stays. That is a full meter, not a plan without a quota.
+    #[test]
+    fn parse_exhausted() {
+        let body = r#"{
+  "copilot_plan": "business",
+  "quota_reset_date_utc": "2026-12-01T00:00:00.000Z",
+  "quota_snapshots": {
+    "premium_interactions": {
+      "overage_count": 0, "overage_permitted": false, "percent_remaining": 0.0,
+      "quota_id": "premium_interactions", "quota_remaining": 0.0, "unlimited": false,
+      "has_quota": false, "credits_used": 13500, "remaining": 0, "entitlement": 13500
+    }
+  }
+}"#;
+        let q = parse(body.as_bytes()).expect("parse");
+        assert_eq!(q.percent_used, 100);
+        assert_eq!(q.used, 13500);
+        assert_eq!(q.remaining, 0);
+        assert_eq!(q.entitlement, 13500);
+        assert_eq!(q.resets_at, Some(utc(2026, 12, 1)));
+    }
+
     #[test]
     fn parse_no_quota() {
         let cases = [
@@ -411,8 +439,8 @@ mod tests {
                 r#"{"quota_snapshots":{"premium_interactions":{"unlimited":true,"has_quota":true,"entitlement":300}}}"#,
             ),
             (
-                "has_quota false",
-                r#"{"quota_snapshots":{"premium_interactions":{"has_quota":false,"entitlement":300}}}"#,
+                "has_quota false and no entitlement",
+                r#"{"quota_snapshots":{"premium_interactions":{"has_quota":false,"entitlement":0}}}"#,
             ),
             (
                 "zero entitlement",

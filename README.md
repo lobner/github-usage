@@ -27,7 +27,8 @@ Premium requests: 6% used
 Once usage first reaches `ALERT_PERCENT` (80% by default) you get a Notification
 Centre banner, re-armed after each monthly reset. On a plan with no metered
 premium requests the row reads *unlimited on this plan* and the percentage stays
-out of the menu bar entirely.
+out of the menu bar entirely. A used-up allowance is not such a plan: it shows
+`100%`.
 
 The numbers come from `https://api.github.com/copilot_internal/user`, the internal
 endpoint the editor extensions call for "premium requests remaining" — there is no
@@ -64,7 +65,7 @@ and once when it ends.
 - A **Notification Centre banner** when a *new* incident first appears while the
   app is running.
 
-<img width="440" alt="The menu bar showing 28%, and the dropdown: premium-request credits, service status, Launch at Login and the About row" src="docs/menu.png" />
+<img width="278" alt="The menu bar showing 100%, and the dropdown: premium-request credits, service status, Launch at Login and the About row" src="docs/menu.png" />
 
 The dropdown lists each ongoing incident as **what its newest update actually
 says** — `Update — We are experiencing degraded availability for chat & agent

@@ -48,10 +48,8 @@ impl Incident {
     /// terminal label. An empty status counts as not ongoing, so an entry that
     /// cannot be parsed never raises a false alarm.
     pub fn is_ongoing(&self) -> bool {
-        !matches!(
-            self.latest_status.trim().to_lowercase().as_str(),
-            "" | "resolved" | "completed"
-        )
+        let s = self.latest_status.trim();
+        !(s.is_empty() || s.eq_ignore_ascii_case("resolved") || s.eq_ignore_ascii_case("completed"))
     }
 }
 

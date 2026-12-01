@@ -14,6 +14,7 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -122,6 +123,16 @@ struct Premium {
     has_quota: bool,
 }
 
+/// In-memory cache of the token read from `gh` / Keychain / `hosts.yml` so
+/// steady-state 60 s polls do not spawn `gh auth token` 1,440 times a day.
+/// Cleared automatically on HTTP 401/403 and on "Refresh now".
+static TOKEN_CACHE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Drops any cached CLI/keychain token so the next [`fetch`] reads it fresh.
+pub fn forget_token() {
+    *TOKEN_CACHE.lock().unwrap() = None;
+}
+
 /// Reads the token and queries the endpoint. `url` can override the endpoint
 /// for offline tests: empty means DEFAULT_URL, and a file:// URL is read
 /// straight off disk.
@@ -136,32 +147,60 @@ fn get(url: &str, deadline: Instant) -> Result<Vec<u8>, Error> {
         return std::fs::read(path).map_err(|e| Error::Other(http::go_open_error(path, &e)));
     }
 
-    let token = token(deadline)?;
+    let (tok, from_cache) = resolve_token(deadline)?;
+    match fetch_with_token(url, &tok, deadline) {
+        Ok(body) => Ok(body),
+        // If a cached token was rejected, drop it and try once with a freshly
+        // read token so re-authenticating with `gh auth login` recovers at once.
+        Err((Some(401 | 403), orig_err)) if from_cache => {
+            forget_token();
+            let (fresh, _) = resolve_token(deadline)?;
+            if fresh == tok {
+                return Err(orig_err);
+            }
+            fetch_with_token(url, &fresh, deadline).map_err(|(_, err)| err)
+        }
+        Err((_, err)) => Err(err),
+    }
+}
 
+fn fetch_with_token(
+    url: &str,
+    tok: &str,
+    deadline: Instant,
+) -> Result<Vec<u8>, (Option<u16>, Error)> {
     let mut resp = http::agent()
         .get(url)
-        .header("Authorization", &format!("token {token}"))
+        .header("Authorization", &format!("token {tok}"))
         .header("Accept", "application/json")
         .header("User-Agent", USER_AGENT)
         .config()
         .timeout_global(Some(http::timeout(CLIENT_TIMEOUT, deadline)))
         .build()
         .call()
-        .map_err(|e| Error::Other(format!("Get {url:?}: {e}")))?;
+        .map_err(|e| (None, Error::Other(format!("Get {url:?}: {e}"))))?;
 
-    match resp.status().as_u16() {
-        200 => {
-            http::read_limited(resp.body_mut(), BODY_LIMIT).map_err(|e| Error::Other(e.to_string()))
-        }
+    let code = resp.status().as_u16();
+    match code {
+        200 => http::read_limited(resp.body_mut(), BODY_LIMIT)
+            .map_err(|e| (Some(code), Error::Other(e.to_string()))),
         // Deliberately says nothing about the token itself.
-        code @ (401 | 403) => Err(Error::Other(format!(
-            "GitHub rejected the token (HTTP {code}) — try `gh auth login`"
-        ))),
-        404 => Err(Error::NoQuota),
-        code => Err(Error::Other(format!(
-            "copilot endpoint returned HTTP {code}"
-        ))),
+        401 | 403 => Err((
+            Some(code),
+            Error::Other(format!(
+                "GitHub rejected the token (HTTP {code}) — try `gh auth login`"
+            )),
+        )),
+        404 => Err((Some(code), Error::NoQuota)),
+        _ => Err((
+            Some(code),
+            Error::Other(format!("copilot endpoint returned HTTP {code}")),
+        )),
     }
+}
+
+fn round_i64(f: f64) -> i64 {
+    if f.is_finite() { f.round() as i64 } else { 0 }
 }
 
 fn parse(body: &[u8]) -> Result<Quota, Error> {
@@ -179,15 +218,14 @@ fn parse(body: &[u8]) -> Result<Quota, Error> {
 
     // percent_remaining is the number that GitHub's own UI shows, so derive
     // from it instead of recomputing, and report it as claude-usage does: used.
-    // `as i64` truncates towards zero, as Go's int() conversion does.
-    let used = (100 - (p.percent_remaining + 0.5) as i64).clamp(0, 100);
+    let used = (100 - round_i64(p.percent_remaining)).clamp(0, 100);
 
     Ok(Quota {
         percent_used: used,
-        used: (p.entitlement - p.remaining + 0.5) as i64,
-        remaining: (p.remaining + 0.5) as i64,
-        entitlement: (p.entitlement + 0.5) as i64,
-        overage: (p.overage + 0.5) as i64,
+        used: round_i64(p.entitlement - p.remaining),
+        remaining: round_i64(p.remaining),
+        entitlement: round_i64(p.entitlement),
+        overage: round_i64(p.overage),
         resets_at: reset_time(&r),
         plan: r.copilot_plan.clone(),
     })
@@ -204,34 +242,34 @@ fn reset_time(r: &ApiResponse) -> Option<DateTime<Utc>> {
         .map(|t| t.and_utc())
 }
 
-/// Returns the GitHub token to authenticate with: GH_TOKEN or GITHUB_TOKEN if
-/// set, otherwise what the GitHub CLI has stored. The value is never logged or
-/// shown in the UI.
+/// Returns the GitHub token to authenticate with and whether it came from the
+/// in-memory cache: GH_TOKEN or GITHUB_TOKEN if set, otherwise whatever the
+/// GitHub CLI has stored. The value is never logged or shown in the UI.
 ///
 /// The CLI's own store is read three ways, because a menu-bar app started by
 /// Finder or at login gets a minimal PATH - /usr/bin:/bin and similar - without
 /// Homebrew, where gh usually is. Asking for "gh" by name therefore works in a
 /// terminal and fails in the built app.
-fn token(deadline: Instant) -> Result<String, Error> {
+fn resolve_token(deadline: Instant) -> Result<(String, bool), Error> {
     for key in ["GH_TOKEN", "GITHUB_TOKEN"] {
         if let Ok(v) = std::env::var(key) {
             let v = v.trim();
             if !v.is_empty() {
-                return Ok(v.to_string());
+                return Ok((v.to_string(), false));
             }
         }
     }
+    if let Some(cached) = TOKEN_CACHE.lock().unwrap().clone() {
+        return Ok((cached, true));
+    }
     // Ask the CLI first: it knows where it put the token, and reading it
     // through gh raises no keychain prompt, because gh owns that item.
-    if let Some(t) = token_from_cli(deadline) {
-        return Ok(t);
-    }
-    // Then the stores that gh writes to, for when the binary is not found.
-    if let Some(t) = token_from_keychain(deadline) {
-        return Ok(t);
-    }
-    if let Some(t) = token_from_hosts_file() {
-        return Ok(t);
+    let found = token_from_cli(deadline)
+        .or_else(|| token_from_keychain(deadline))
+        .or_else(token_from_hosts_file);
+    if let Some(t) = found {
+        *TOKEN_CACHE.lock().unwrap() = Some(t.clone());
+        return Ok((t, false));
     }
     // Say which of the two situations this is: "run gh auth login" is no help
     // to someone who has already done exactly that.
@@ -333,10 +371,15 @@ fn non_empty(out: Vec<u8>) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Cap retained subprocess stdout at 2 MiB; excess bytes are still drained so
+/// a chatty child cannot block on a full pipe.
+const MAX_CMD_OUTPUT: usize = 2 << 20;
+
 /// Runs `cmd` and returns its stdout when it exits with success before
-/// `deadline`. It is stopped at the deadline. Stdout is read on a second thread
-/// while the process runs, as Go's `Output()` does: a process with more output
-/// than the pipe holds otherwise blocks on its write, and never exits.
+/// `deadline` (capped at [`MAX_CMD_OUTPUT`]). Stdout is read on a second thread
+/// while the process runs so a child with more output than the pipe holds never
+/// blocks on write. A short post-exit grace period prevents deadlocking if a
+/// backgrounded grandchild inherited stdout.
 fn output_by(mut cmd: Command, deadline: Instant) -> Option<Vec<u8>> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -345,22 +388,41 @@ fn output_by(mut cmd: Command, deadline: Instant) -> Option<Vec<u8>> {
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        stdout.read_to_end(&mut out).map(|_| out)
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let buf_reader = Arc::clone(&buf);
+    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut out = buf_reader.lock().unwrap();
+                    let room = MAX_CMD_OUTPUT.saturating_sub(out.len());
+                    if room > 0 {
+                        out.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+        }
+        let _ = done_tx.send(());
     });
 
-    let status = match child.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Some(status)) => status,
+    let success = match child.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Some(status)) => status.success(),
         _ => {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = reader.join(); // the pipe closes when the process dies
-            return None;
+            false
         }
     };
-    let out = reader.join().ok()?.ok()?;
-    status.success().then_some(out)
+    if !success {
+        let _ = done_rx.recv_timeout(Duration::from_millis(100));
+        return None;
+    }
+    let _ = done_rx.recv_timeout(Duration::from_millis(500));
+    let out = std::mem::take(&mut *buf.lock().unwrap());
+    Some(out)
 }
 
 #[cfg(test)]
@@ -602,6 +664,25 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "echo partial; exit 44"]);
         assert!(output_by(cmd, Instant::now() + Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
+    fn output_by_does_not_hang_on_grandchild_holding_stdout() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf 'hello'; (/bin/sleep 5 &)"]);
+        let start = Instant::now();
+        let out = output_by(cmd, start + Duration::from_secs(3)).expect("output");
+        assert_eq!(out, b"hello");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn cached_token_is_reused_and_forgotten() {
+        forget_token();
+        *TOKEN_CACHE.lock().unwrap() = Some("cached-tok".into());
+        assert_eq!(TOKEN_CACHE.lock().unwrap().as_deref(), Some("cached-tok"));
+        forget_token();
+        assert!(TOKEN_CACHE.lock().unwrap().is_none());
     }
 
     /// Diagnostic: reads the token and the live endpoint, and prints the quota.

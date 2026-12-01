@@ -35,12 +35,13 @@ mod tray;
 
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeDelta, Utc};
-use crossbeam_channel::{Receiver, Sender, bounded, select, tick};
+use crossbeam_channel::{Receiver, Select, Sender, after, bounded, select, tick};
 
 use tray::MenuItem;
 
@@ -145,12 +146,14 @@ fn on_ready() {
     // status page, so there is no separate menu item for it.
     let status = tray::add_item("Service status: checking…", "Open githubstatus.com");
 
+    let mut clicks = ClickRouter::default();
+
     // A fixed pool of incident rows, shown, hidden and relabelled on each poll.
     let mut incidents = Vec::with_capacity(MAX_INCIDENT_ITEMS);
     for idx in 0..MAX_INCIDENT_ITEMS {
         let mi = tray::add_item("", "");
         mi.hide();
-        on_click(&mi, move || open_url(&incident_url(idx)));
+        clicks.on(&mi, move || open_url(&incident_url(idx)));
         incidents.push(mi);
     }
     tray::add_separator();
@@ -174,15 +177,13 @@ fn on_ready() {
     let about = tray::add_item(&about_title(), &about_tooltip());
     let quit = tray::add_item("Quit", "Quit GitHub Usage");
 
-    on_click(&open_page, || open_url(USAGE_PAGE_URL));
-    on_click(&status, || open_url(STATUS_PAGE_URL));
-    on_click(&refresh, trigger_refresh);
-    on_click(&login, toggle_launch_at_login);
-    on_click(&about, || open_url(&release_notes_url()));
-    thread::spawn(move || {
-        let _ = quit.clicked().recv();
-        tray::quit();
-    });
+    clicks.on(&open_page, || open_url(USAGE_PAGE_URL));
+    clicks.on(&status, || open_url(STATUS_PAGE_URL));
+    clicks.on(&refresh, trigger_refresh);
+    clicks.on_async(&login, toggle_launch_at_login);
+    clicks.on(&about, || open_url(&release_notes_url()));
+    clicks.on(&quit, tray::quit);
+    clicks.spawn();
 
     // Opening the menu means the user has seen the alert: stop the blinking.
     tray::on_menu_will_open(|| {
@@ -204,14 +205,61 @@ fn on_ready() {
     thread::spawn(offer_launch_at_login);
 }
 
-/// Runs `f` on its own thread for each click on `item`, one click at a time.
-fn on_click(item: &MenuItem, f: impl Fn() + Send + 'static) {
-    let clicks = item.clicked().clone();
-    thread::spawn(move || {
-        for () in clicks.iter() {
-            f();
-        }
-    });
+type ClickHandler = Box<dyn Fn() + Send>;
+
+/// Dispatches clicks for every menu row on a single OS thread instead of
+/// keeping one idle thread per row. Slow handlers (`on_async`) run on a
+/// short-lived worker thread with a re-entrancy guard.
+#[derive(Default)]
+struct ClickRouter {
+    handlers: Vec<(Receiver<()>, ClickHandler)>,
+}
+
+impl ClickRouter {
+    fn on(&mut self, item: &MenuItem, f: impl Fn() + Send + 'static) {
+        self.handlers.push((item.clicked().clone(), Box::new(f)));
+    }
+
+    fn on_async(&mut self, item: &MenuItem, f: fn()) {
+        let busy = std::sync::Arc::new(AtomicBool::new(false));
+        self.on(item, move || {
+            if busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let busy = std::sync::Arc::clone(&busy);
+            thread::spawn(move || {
+                struct Reset(std::sync::Arc<AtomicBool>);
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = Reset(busy);
+                f();
+            });
+        });
+    }
+
+    fn spawn(self) {
+        thread::spawn(move || {
+            let mut sel = Select::new();
+            for (rx, _) in &self.handlers {
+                sel.recv(rx);
+            }
+            loop {
+                let oper = sel.select();
+                let idx = oper.index();
+                if oper.recv(&self.handlers[idx].0).is_ok() {
+                    (self.handlers[idx].1)();
+                } else {
+                    break;
+                }
+            }
+        });
+    }
 }
 
 /// Names the app and the build in one line, so the version is visible without
@@ -400,31 +448,43 @@ fn icon_loop() {
         }
     };
 
-    let ticker = tick(BLINK_INTERVAL);
     loop {
-        select! {
-            recv(ICON_UPDATES.1) -> u => {
-                let Ok(u) = u else { return };
-                if !u.ongoing {
-                    if st != IconState::Ok {
+        if st == IconState::Alert {
+            let blink = after(BLINK_INTERVAL);
+            select! {
+                recv(ICON_UPDATES.1) -> u => {
+                    let Ok(u) = u else { return };
+                    if !u.ongoing {
                         apply(&mut st, &mut red, IconState::Ok);
+                    } else if u.is_new {
+                        apply(&mut st, &mut red, IconState::Alert);
                     }
-                } else if u.is_new || st == IconState::Ok {
-                    // A new incident starts the blink again, even if an earlier
-                    // one has already been acknowledged.
-                    apply(&mut st, &mut red, IconState::Alert);
                 }
-            }
-            recv(ICON_ACK.1) -> _ => {
-                if st == IconState::Alert {
+                recv(ICON_ACK.1) -> _ => {
                     apply(&mut st, &mut red, IconState::Ack);
                 }
-            }
-            recv(ticker) -> _ => {
-                if st == IconState::Alert {
+                recv(blink) -> _ => {
                     let on = !red;
                     set_red(&mut red, on);
                 }
+            }
+        } else {
+            // No incident blinking: block without any timer so idle wakeups
+            // stay at zero while services are operational or already seen.
+            select! {
+                recv(ICON_UPDATES.1) -> u => {
+                    let Ok(u) = u else { return };
+                    if !u.ongoing {
+                        if st != IconState::Ok {
+                            apply(&mut st, &mut red, IconState::Ok);
+                        }
+                    } else if u.is_new || st == IconState::Ok {
+                        // A new incident starts the blink again, even if an earlier
+                        // one has already been acknowledged.
+                        apply(&mut st, &mut red, IconState::Alert);
+                    }
+                }
+                recv(ICON_ACK.1) -> _ => {}
             }
         }
     }
@@ -435,6 +495,7 @@ struct Poller {
     last_ongoing: HashSet<String>,
     first_run: bool,
     etag: String,
+    last_status_tooltip: String,
     credits_alerted: bool,
     credits_first_run: bool,
 }
@@ -445,10 +506,16 @@ impl Default for Poller {
             last_ongoing: HashSet::new(),
             first_run: true,
             etag: String::new(),
+            last_status_tooltip: String::new(),
             credits_alerted: false,
             credits_first_run: true,
         }
     }
+}
+
+enum PollEvent {
+    Feed(Result<feed::Fetched, String>),
+    Credits(Result<credits::Quota, credits::Error>),
 }
 
 impl Poller {
@@ -458,52 +525,73 @@ impl Poller {
         loop {
             select! {
                 recv(ticker) -> _ => self.poll(),
-                recv(REFRESH_NOW.1) -> _ => self.poll(),
+                recv(REFRESH_NOW.1) -> _ => {
+                    credits::forget_token();
+                    self.poll();
+                }
             }
         }
     }
 
     fn poll(&mut self) {
-        self.check();
-        self.check_credits();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let etag = self.etag.clone();
+        let (tx, rx) = bounded(2);
+
+        // Fetch the Atom status feed and Copilot credits concurrently so a
+        // slow or offline endpoint cannot delay the other.
+        thread::scope(|s| {
+            let tx_feed = tx.clone();
+            s.spawn(move || {
+                let res = feed::fetch(&CONFIG.feed_url, &etag, deadline);
+                let _ = tx_feed.send(PollEvent::Feed(res));
+            });
+
+            let tx_credits = tx.clone();
+            s.spawn(move || {
+                let res = credits::fetch(&CONFIG.copilot_url, deadline);
+                let _ = tx_credits.send(PollEvent::Credits(res));
+            });
+            drop(tx);
+
+            for event in rx {
+                match event {
+                    PollEvent::Feed(res) => self.apply_feed(res),
+                    PollEvent::Credits(res) => self.apply_credits(res),
+                }
+            }
+        });
     }
 
     /// Refreshes the Copilot premium-request allowance: the percentage in the
     /// menu bar and the three rows at the top of the menu.
-    fn check_credits(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(20);
+    fn apply_credits(&mut self, result: Result<credits::Quota, credits::Error>) {
         let m = menu();
 
-        let q = match credits::fetch(&CONFIG.copilot_url, deadline) {
+        let q = match result {
             Ok(q) => q,
             Err(credits::Error::NoQuota) => {
                 // An unlimited or quota-less plan: nothing to meter, so stay out
                 // of the bar.
-                tray::set_title("");
-                m.credits
-                    .set_title("Premium requests: unlimited on this plan");
-                m.credits_count.hide();
-                m.credits_reset.hide();
+                tray::batch(|| {
+                    tray::set_title("");
+                    m.credits
+                        .set_title("Premium requests: unlimited on this plan");
+                    m.credits_count.hide();
+                    m.credits_reset.hide();
+                });
                 return;
             }
             Err(err) => {
-                tray::set_title("⚠");
-                m.credits.set_title(&format!("⚠  {err}"));
-                m.credits_count.hide();
-                m.credits_reset.hide();
+                tray::batch(|| {
+                    tray::set_title("⚠");
+                    m.credits.set_title(&format!("⚠  {err}"));
+                    m.credits_count.hide();
+                    m.credits_reset.hide();
+                });
                 return;
             }
         };
-
-        tray::set_title(&format!("{}%", q.percent_used));
-        m.credits
-            .set_title(&format!("Premium requests: {}% used", q.percent_used));
-        m.credits.set_tooltip(&format!(
-            "{} of {} premium-request credits used on the {} plan",
-            thousands(q.used),
-            thousands(q.entitlement),
-            q.plan
-        ));
 
         let mut count = format!(
             "   {} of {} credits",
@@ -513,17 +601,29 @@ impl Poller {
         if q.overage > 0 {
             count += &format!("  (+{} over)", thousands(q.overage));
         }
-        m.credits_count.set_title(&count);
-        m.credits_count.show();
 
-        match q.resets_at {
-            None => m.credits_reset.hide(),
-            Some(t) => {
-                m.credits_reset
-                    .set_title(&format!("   resets {}", humanize_reset(t, Utc::now())));
-                m.credits_reset.show();
+        tray::batch(|| {
+            tray::set_title(&format!("{}%", q.percent_used));
+            m.credits
+                .set_title(&format!("Premium requests: {}% used", q.percent_used));
+            m.credits.set_tooltip(&format!(
+                "{} of {} premium-request credits used on the {} plan",
+                thousands(q.used),
+                thousands(q.entitlement),
+                q.plan
+            ));
+            m.credits_count.set_title(&count);
+            m.credits_count.show();
+
+            match q.resets_at {
+                None => m.credits_reset.hide(),
+                Some(t) => {
+                    m.credits_reset
+                        .set_title(&format!("   resets {}", humanize_reset(t, Utc::now())));
+                    m.credits_reset.show();
+                }
             }
-        }
+        });
 
         self.notify_credits_threshold(&q);
     }
@@ -553,29 +653,34 @@ impl Poller {
         self.credits_first_run = false;
     }
 
-    fn check(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(20);
+    fn apply_feed(&mut self, result: Result<feed::Fetched, String>) {
         let m = menu();
-
-        let result = feed::fetch(&CONFIG.feed_url, &self.etag, deadline);
         let now = Local::now();
 
         let body = match result {
             Err(_) => {
                 // Keep the last known state. Only note that the refresh failed.
-                m.last_check
-                    .set_title(&format!("Last check failed {}", now.format("%H:%M:%S")));
-                tray::set_tooltip(&format!(
-                    "GitHub Usage — offline (tried {})",
-                    now.format("%H:%M")
-                ));
+                tray::batch(|| {
+                    m.last_check
+                        .set_title(&format!("Last check failed {}", now.format("%H:%M:%S")));
+                    tray::set_tooltip(&format!(
+                        "GitHub Usage — offline (tried {})",
+                        now.format("%H:%M")
+                    ));
+                });
                 return;
             }
             Ok(feed::Fetched::NotModified) => {
-                m.last_check.set_title(&format!(
-                    "Last checked {} (no change)",
-                    now.format("%H:%M:%S")
-                ));
+                // Restore the status tooltip in case a prior poll was offline.
+                tray::batch(|| {
+                    if !self.last_status_tooltip.is_empty() {
+                        tray::set_tooltip(&self.last_status_tooltip);
+                    }
+                    m.last_check.set_title(&format!(
+                        "Last checked {} (no change)",
+                        now.format("%H:%M:%S")
+                    ));
+                });
                 return;
             }
             Ok(feed::Fetched::Body { body, etag }) => {
@@ -591,7 +696,7 @@ impl Poller {
         };
 
         let ongoing = feed::ongoing(&incidents);
-        update_menu(&ongoing);
+        self.last_status_tooltip = update_menu(&ongoing);
         let is_new = self.notify_new(&ongoing);
         let _ = ICON_UPDATES.0.send(IconUpdate {
             ongoing: !ongoing.is_empty(),
@@ -677,74 +782,83 @@ fn thousands(n: i64) -> String {
     out
 }
 
-/// Relabels the menu contents. The menu-bar icon itself is left to icon_loop,
-/// which blinks it until the user opens the menu.
-fn update_menu(ongoing: &[feed::Incident]) {
+/// Relabels the menu contents and returns the status tooltip that was applied.
+/// The menu-bar icon itself is left to icon_loop, which blinks it until the
+/// user opens the menu.
+fn update_menu(ongoing: &[feed::Incident]) -> String {
     let m = menu();
-    let mut urls = CURRENT_URLS.lock().unwrap();
-    for u in urls.iter_mut() {
-        u.clear();
-    }
-
-    if ongoing.is_empty() {
-        tray::set_tooltip("GitHub Usage — all systems operational");
-        m.status.set_title("✓  All systems operational");
-        m.status
-            .set_tooltip("githubstatus.com reports all systems operational");
-        for mi in &m.incidents {
-            mi.hide();
+    {
+        let mut urls = CURRENT_URLS.lock().unwrap();
+        for (i, u) in urls.iter_mut().enumerate() {
+            match ongoing.get(i) {
+                Some(inc) => u.clone_from(&inc.url),
+                None => u.clear(),
+            }
         }
-        return;
     }
 
-    tray::set_tooltip(&format!(
-        "GitHub Usage — {} ongoing incident(s)",
-        ongoing.len()
-    ));
-
-    let mut status = if ongoing.len() == 1 {
-        "●  1 ongoing incident".to_string()
+    let tooltip = if ongoing.is_empty() {
+        "GitHub Usage — all systems operational".to_string()
     } else {
-        format!("●  {} ongoing incidents", ongoing.len())
+        format!("GitHub Usage — {} ongoing incident(s)", ongoing.len())
     };
-    if ongoing.len() > MAX_INCIDENT_ITEMS {
-        status += &format!("  (showing {MAX_INCIDENT_ITEMS})");
-    }
-    m.status.set_title(&status);
-    m.status
-        .set_tooltip("githubstatus.com — click to open the status page");
 
-    for (i, mi) in m.incidents.iter().enumerate() {
-        let Some(inc) = ongoing.get(i) else {
-            mi.hide();
-            continue;
-        };
-
-        // Show what the newest update actually says. The entry title is
-        // generic ("Incident with Copilot") and says no more than the icon
-        // already does; the update carries the detail.
-        let text = if inc.latest_update.is_empty() {
-            &inc.title
-        } else {
-            &inc.latest_update
-        };
-        let label = if inc.latest_status.is_empty() {
-            text.clone()
-        } else {
-            format!("{} — {}", inc.latest_status, text)
-        };
-        mi.set_title(&format!("   {}", truncate(&label, INCIDENT_LABEL_MAX_LEN)));
-
-        // The tooltip carries the title and the whole update, not cut.
-        let mut tip = format!("{} ({})", inc.title, inc.latest_status);
-        if !inc.latest_update.is_empty() {
-            tip += "\n";
-            tip += &inc.latest_update;
+    tray::batch(|| {
+        tray::set_tooltip(&tooltip);
+        if ongoing.is_empty() {
+            m.status.set_title("✓  All systems operational");
+            m.status
+                .set_tooltip("githubstatus.com reports all systems operational");
+            for mi in &m.incidents {
+                mi.hide();
+            }
+            return;
         }
-        mi.set_tooltip(&tip);
-        urls[i] = inc.url.clone();
-        mi.show();
-    }
+
+        let mut status = if ongoing.len() == 1 {
+            "●  1 ongoing incident".to_string()
+        } else {
+            format!("●  {} ongoing incidents", ongoing.len())
+        };
+        if ongoing.len() > MAX_INCIDENT_ITEMS {
+            status += &format!("  (showing {MAX_INCIDENT_ITEMS})");
+        }
+        m.status.set_title(&status);
+        m.status
+            .set_tooltip("githubstatus.com — click to open the status page");
+
+        for (i, mi) in m.incidents.iter().enumerate() {
+            let Some(inc) = ongoing.get(i) else {
+                mi.hide();
+                continue;
+            };
+
+            // Show what the newest update actually says. The entry title is
+            // generic ("Incident with Copilot") and says no more than the icon
+            // already does; the update carries the detail.
+            let text = if inc.latest_update.is_empty() {
+                &inc.title
+            } else {
+                &inc.latest_update
+            };
+            let label = if inc.latest_status.is_empty() {
+                text.clone()
+            } else {
+                format!("{} — {}", inc.latest_status, text)
+            };
+            mi.set_title(&format!("   {}", truncate(&label, INCIDENT_LABEL_MAX_LEN)));
+
+            // The tooltip carries the title and the whole update, not cut.
+            let mut tip = format!("{} ({})", inc.title, inc.latest_status);
+            if !inc.latest_update.is_empty() {
+                tip += "\n";
+                tip += &inc.latest_update;
+            }
+            mi.set_tooltip(&tip);
+            mi.show();
+        }
+    });
+    tooltip
 }
 
 fn trigger_refresh() {
